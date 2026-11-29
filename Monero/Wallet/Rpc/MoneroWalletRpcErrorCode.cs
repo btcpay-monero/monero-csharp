@@ -60,11 +60,25 @@ public static class MoneroWalletRpcErrorCodeExtensions
 {
     public static int ToCode(this MoneroWalletRpcErrorCode errorCode) => (int)errorCode;
 
-    public static bool HasCode(this MoneroError error, MoneroWalletRpcErrorCode errorCode) =>
-        error.GetCode() == (int)errorCode;
+    public static bool HasCode(this MoneroError error, MoneroWalletRpcErrorCode errorCode)
+    {
+        if (error == null)
+        {
+            throw new ArgumentNullException(nameof(error));
+        }
 
-    public static MoneroWalletRpcErrorCode? GetWalletRpcErrorCode(this MoneroError error) =>
-        error.GetCode() is int code && Enum.IsDefined(typeof(MoneroWalletRpcErrorCode), code)
+        return error.GetCode() == (int)errorCode;
+    }
+
+    public static MoneroWalletRpcErrorCode? GetWalletRpcErrorCode(this MoneroError error)
+    {
+        if (error == null)
+        {
+            throw new ArgumentNullException(nameof(error));
+        }
+
+        return error.GetCode() is int code && Enum.IsDefined(typeof(MoneroWalletRpcErrorCode), code)
             ? (MoneroWalletRpcErrorCode)code
             : null;
+    }
 }

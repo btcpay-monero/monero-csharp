@@ -31,11 +31,25 @@ public static class MoneroDaemonRpcErrorCodeExtensions
 {
     public static int ToCode(this MoneroDaemonRpcErrorCode errorCode) => (int)errorCode;
 
-    public static bool HasCode(this MoneroError error, MoneroDaemonRpcErrorCode errorCode) =>
-        error.GetCode() == (int)errorCode;
+    public static bool HasCode(this MoneroError error, MoneroDaemonRpcErrorCode errorCode)
+    {
+        if (error == null)
+        {
+            throw new ArgumentNullException(nameof(error));
+        }
 
-    public static MoneroDaemonRpcErrorCode? GetDaemonRpcErrorCode(this MoneroError error) =>
-        error.GetCode() is int code && Enum.IsDefined(typeof(MoneroDaemonRpcErrorCode), code)
+        return error.GetCode() == (int)errorCode;
+    }
+
+    public static MoneroDaemonRpcErrorCode? GetDaemonRpcErrorCode(this MoneroError error)
+    {
+        if (error == null)
+        {
+            throw new ArgumentNullException(nameof(error));
+        }
+
+        return error.GetCode() is int code && Enum.IsDefined(typeof(MoneroDaemonRpcErrorCode), code)
             ? (MoneroDaemonRpcErrorCode)code
             : null;
+    }
 }
