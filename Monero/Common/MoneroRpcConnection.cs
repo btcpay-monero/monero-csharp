@@ -43,7 +43,8 @@ public class MoneroRpcConnection(Uri uri, string username, string password, Http
             statusCode = rawResult.StatusCode;
             reasonPhrase = rawResult.ReasonPhrase;
             isSuccessStatusCode = rawResult.IsSuccessStatusCode;
-            rawJson = await rawResult.Content.ReadAsStringAsync(cts);
+            // cts is a value type and .NET 10 also guarantees non-null response content it cannot ever be null.
+            rawJson = await rawResult.Content.ReadAsStringAsync(cts); // nosemgrep: codacy.csharp.security.null-dereference
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
