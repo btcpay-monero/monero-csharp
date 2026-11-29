@@ -33,6 +33,13 @@ public class MoneroRpcConnectionUnitTest
             send(request, cancellationToken);
     }
 
+    private sealed class RecordingWalletListener : MoneroWalletListener
+    {
+        public List<ulong> Heights { get; } = [];
+
+        public override void OnNewBlock(ulong height) => Heights.Add(height);
+    }
+
     private static string RpcErrorJson(int code, string message) =>
         JsonSerializer.Serialize(new
         {
@@ -146,6 +153,18 @@ public class MoneroRpcConnectionUnitTest
 
         _clients.Add(client);
         return new MoneroRpcConnection(new Uri("http://127.0.0.1:18082/"), "user", "pass", client);
+    }
+
+    private MoneroWalletRpc CreateWalletWithRpcResponses(Func<string, HttpResponseMessage> respond)
+    {
+        StubHandler handler = new(async (request, token) =>
+        {
+            using JsonDocument body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            return respond(body.RootElement.GetProperty("method").GetString()!);
+        });
+        HttpClient client = new(handler);
+        _clients.Add(client);
+        return new MoneroWalletRpc(new MoneroRpcConnection(new Uri("http://127.0.0.1:18082/"), "", "", client));
     }
 
     // The request must be a JSON-RPC 2.0 POST to /json_rpc with basic auth and the method/params in the body
@@ -433,8 +452,14 @@ public class MoneroRpcConnectionUnitTest
         MoneroWalletRpc wallet =
             CreateWalletWithRpcError(MoneroWalletRpcErrorCode.NoDaemonConnection, rpcMessage);
 
-        MoneroError? first = await Assert.CatchAsync<MoneroError>(async () => await wallet.Sync(null, null));
-        Assert.That(first!.Message, Is.EqualTo("Wallet is not connected to daemon"));
+        MoneroRpcError first = (await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.Sync(123, null)))!;
+        Assert.That(first.Message, Is.EqualTo("Wallet is not connected to daemon"));
+        Assert.That(first.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NoDaemonConnection));
+        Assert.That(first.GetRpcMethod(), Is.EqualTo("refresh"));
+        AssertNormalizedErrorPreservesOriginal(first, rpcMessage);
+        var parameters = (Dictionary<string, object?>)first.GetRpcParams()!;
+        Assert.That(parameters["start_height"], Is.EqualTo(123UL));
 
         Task second = Task.Run(async () =>
         {
@@ -444,6 +469,73 @@ public class MoneroRpcConnectionUnitTest
         Task finished = await Task.WhenAny(second, Task.Delay(TimeSpan.FromSeconds(5)));
 
         Assert.That(finished, Is.SameAs(second), "Sync() deadlocked: _syncSem was not released after an RPC error");
+        await second;
+    }
+
+    // Both early poll returns must release the poller semaphore so later syncs and notifications continue.
+    [TestCase(false, TestName = "TestSyncWithListenerContinuesAfterInitialSnapshot")]
+    [TestCase(true, TestName = "TestSyncWithListenerContinuesAfterClosedWalletPoll")]
+    public async Task TestSyncWithListenerContinuesAfterEarlyPollReturn(bool initiallyClosed)
+    {
+        TaskCompletionSource initialPoll = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int walletClosed = initiallyClosed ? 1 : 0;
+        int heightCalls = 0;
+        int accountCalls = 0;
+        int refreshCalls = 0;
+        MoneroWalletRpc wallet = CreateWalletWithRpcResponses(method =>
+        {
+            switch (method)
+            {
+                case "get_address":
+                    if (Volatile.Read(ref walletClosed) == 1)
+                    {
+                        initialPoll.TrySetResult();
+                        return JsonResponse(HttpStatusCode.OK,
+                            RpcErrorJson(MoneroWalletRpcErrorCode.NotOpen.ToCode(), "No wallet file"));
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, PrimaryAddressJson);
+                case "get_height":
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = "1",
+                        result = new { height = Interlocked.Increment(ref heightCalls) }
+                    }));
+                case "get_accounts":
+                    if (Interlocked.Increment(ref accountCalls) == 2)
+                    {
+                        initialPoll.TrySetResult();
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK,
+                        """{"jsonrpc":"2.0","id":"1","result":{"subaddress_accounts":[]}}""");
+                case "refresh":
+                    Interlocked.Increment(ref refreshCalls);
+                    return JsonResponse(HttpStatusCode.OK,
+                        """{"jsonrpc":"2.0","id":"1","result":{"blocks_fetched":0,"received_money":false}}""");
+                default:
+                    throw new InvalidOperationException("Unexpected RPC method: " + method);
+            }
+        });
+        RecordingWalletListener listener = new();
+        try
+        {
+            wallet.AddListener(listener);
+            await initialPoll.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref walletClosed, 0);
+
+            await wallet.Sync(null, null).WaitAsync(TimeSpan.FromSeconds(5));
+            await wallet.Sync(null, null).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(refreshCalls, Is.EqualTo(2));
+            Assert.That(heightCalls, Is.EqualTo(initiallyClosed ? 2 : 3));
+            Assert.That(listener.Heights, Is.EqualTo(initiallyClosed ? new ulong[] { 1 } : new ulong[] { 1, 2 }));
+        }
+        finally
+        {
+            wallet.RemoveListener(listener);
+        }
     }
 
     // Watch-only error (-29) means the wallet is view-only, unknown error (-1) means offline but not view-only
@@ -505,6 +597,46 @@ public class MoneroRpcConnectionUnitTest
 
         Assert.That(ex!.GetWalletRpcErrorCode(), Is.EqualTo(code));
         Assert.That(ex!.GetRpcMethod(), Is.EqualTo("query_key"));
+    }
+
+    // A closed wallet must throw NotOpen rather than report a successful daemon connection.
+    [Test]
+    public async Task TestIsConnectedToDaemonRethrowsNotOpenDuringAddressLookup()
+    {
+        List<string> methods = [];
+        MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.OK,
+            RpcErrorJson(MoneroWalletRpcErrorCode.NotOpen.ToCode(), "No wallet file"), request =>
+            {
+                using JsonDocument body = JsonDocument.Parse(request.Body);
+                methods.Add(body.RootElement.GetProperty("method").GetString()!);
+            });
+        MoneroWalletRpc wallet = new(rpc);
+
+        MoneroRpcError ex = (await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.IsConnectedToDaemon()))!;
+
+        Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NotOpen));
+        Assert.That(ex.Message, Is.EqualTo("No wallet file"));
+        Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_address"));
+        Assert.That(methods, Is.EqualTo(new[] { "get_address" }));
+    }
+
+    // The wallet can close after the address lookup, so NotOpen from the proof check must also propagate.
+    [Test]
+    public async Task TestIsConnectedToDaemonRethrowsNotOpenDuringProofCheck()
+    {
+        List<string> methods = [];
+        MoneroWalletRpc wallet = CreateWalletReachingCheckReserve(
+            () => JsonResponse(HttpStatusCode.OK,
+                RpcErrorJson(MoneroWalletRpcErrorCode.NotOpen.ToCode(), "No wallet file")), methods);
+
+        MoneroRpcError ex = (await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.IsConnectedToDaemon()))!;
+
+        Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NotOpen));
+        Assert.That(ex.Message, Is.EqualTo("No wallet file"));
+        Assert.That(ex.GetRpcMethod(), Is.EqualTo("check_reserve_proof"));
+        Assert.That(methods, Is.EqualTo(CheckReserveMethods));
     }
 
     // Transport failures say nothing about the wallet's daemon connection and must not be converted to true
