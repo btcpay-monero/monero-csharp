@@ -123,7 +123,6 @@ public class MoneroRpcConnectionUnitTest
                 string body = request.Content == null
                     ? ""
                     : await request.Content.ReadAsStringAsync(CancellationToken.None);
-                
                 capture(new CapturedRequest(
                     request.Method,
                     request.RequestUri,
