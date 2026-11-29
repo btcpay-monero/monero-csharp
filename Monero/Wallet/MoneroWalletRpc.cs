@@ -359,11 +359,13 @@ public class MoneroWalletRpc : IMoneroWallet
     {
         try
         {
-            await CheckReserveProof(await GetPrimaryAddress(), "",
-                ""); // TODO (monero-project): provide better way to know if wallet rpc is connected to daemon
+            // TODO (monero-project): provide better way to know if wallet rpc is connected to daemon
+            await CheckReserveProof(await GetPrimaryAddress(), "", "");
             throw new Exception("check reserve expected to fail");
         }
-        catch (MoneroRpcError e) when (e.GetCode() is < 0 && e is not MoneroRpcInvalidResponseError)
+        catch (MoneroRpcError e) when (e.GetCode() is < 0
+            && e is not MoneroRpcInvalidResponseError
+            && !e.HasCode(MoneroWalletRpcErrorCode.NotOpen))
         {
             return !e.Message.Contains("Failed to connect to daemon");
         }
@@ -532,14 +534,10 @@ public class MoneroWalletRpc : IMoneroWallet
             await Poll();
             return result;
         }
-        catch (MoneroError err)
+        catch (MoneroRpcError err) when (err.Message.Equals("no connection to daemon", StringComparison.OrdinalIgnoreCase))
         {
-            if (err.Message.ToLower().Equals("no connection to daemon"))
-            {
-                throw new MoneroError("Wallet is not connected to daemon");
-            }
-
-            throw;
+            throw new MoneroRpcError("Wallet is not connected to daemon", err.GetCode(), err.GetRpcMethod(),
+                err.GetRpcParams(), err);
         }
         finally
         {
