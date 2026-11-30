@@ -215,6 +215,11 @@ public class MoneroWalletRpcUnitTest
 
     private static HttpResponseMessage AccountsResponse(int accountCalls, TaskCompletionSource initialPoll)
     {
+        if (initialPoll == null)
+        {
+            throw new ArgumentNullException(nameof(initialPoll));
+        }
+
         if (accountCalls == 2)
         {
             initialPoll.TrySetResult();
@@ -271,8 +276,10 @@ public class MoneroWalletRpcUnitTest
             await wallet.Sync(null, null).WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.That(refreshCalls, Is.EqualTo(2));
-            Assert.That(heightCalls, Is.EqualTo(expectedHeightCalls));
-            Assert.That(listener.Heights, Is.EqualTo(expectedHeights));
+            // expectedHeightCalls is a non-nullable int.
+            Assert.That(heightCalls, Is.EqualTo(expectedHeightCalls)); // nosemgrep: codacy.csharp.security.null-dereference
+            // NUnit compares expectedHeights without dereferencing it.
+            Assert.That(listener.Heights, Is.EqualTo(expectedHeights)); // nosemgrep: codacy.csharp.security.null-dereference
         }
         finally
         {

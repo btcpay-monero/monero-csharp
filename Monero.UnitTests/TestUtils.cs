@@ -28,15 +28,27 @@ internal static class TestUtils
     }
 
     internal static MoneroRpcConnection CreateRpc(List<HttpClient> clients, HttpStatusCode status, string json,
-        Action<CapturedRequest>? capture = null) =>
-        CreateRpc(clients, _ => new HttpResponseMessage(status)
+        Action<CapturedRequest>? capture = null)
+    {
+        if (clients == null)
+        {
+            throw new ArgumentNullException(nameof(clients));
+        }
+
+        return CreateRpc(clients, _ => new HttpResponseMessage(status)
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         }, capture);
+    }
 
     internal static MoneroRpcConnection CreateRpc(List<HttpClient> clients, Func<CancellationToken, HttpResponseMessage> respond,
         Action<CapturedRequest>? capture = null)
     {
+        if (clients == null)
+        {
+            throw new ArgumentNullException(nameof(clients));
+        }
+
         StubHandler handler = new(async (request, token) =>
         {
             if (capture != null)
@@ -64,6 +76,11 @@ internal static class TestUtils
     internal static MoneroRpcConnection CreateRpcAsync(List<HttpClient> clients, Func<CancellationToken, Task<HttpResponseMessage>> respond,
         TimeSpan? timeout = null)
     {
+        if (clients == null)
+        {
+            throw new ArgumentNullException(nameof(clients));
+        }
+
         StubHandler handler = new((_, token) => respond(token));
         HttpClient client = new(handler);
         if (timeout is TimeSpan clientTimeout)
