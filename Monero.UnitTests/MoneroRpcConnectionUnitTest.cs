@@ -28,16 +28,18 @@ public class MoneroRpcConnectionUnitTest
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
         : HttpMessageHandler
     {
+        // HttpClient supplies a non-null request to the handler.
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken) =>
-            send(request, cancellationToken);
+            send(request, cancellationToken); // nosemgrep: codacy.csharp.security.null-dereference
     }
 
     private sealed class RecordingWalletListener : MoneroWalletListener
     {
         public List<ulong> Heights { get; } = [];
 
-        public override void OnNewBlock(ulong height) => Heights.Add(height);
+        // height is a non-nullable ulong.
+        public override void OnNewBlock(ulong height) => Heights.Add(height); // nosemgrep: codacy.csharp.security.null-dereference
     }
 
     private static string RpcErrorJson(int code, string message) =>
@@ -48,14 +50,22 @@ public class MoneroRpcConnectionUnitTest
             error = new { code, message }
         });
 
+    // code is a non-nullable enum.
     private MoneroWalletRpc CreateWalletWithRpcError(MoneroWalletRpcErrorCode code, string message) =>
-        new(CreateRpc(HttpStatusCode.OK, RpcErrorJson(code.ToCode(), message)));
+        new(CreateRpc(HttpStatusCode.OK, RpcErrorJson(code.ToCode(), message))); // nosemgrep: codacy.csharp.security.null-dereference
 
     private static void AssertNormalizedErrorPreservesOriginal(MoneroRpcError error, string originalMessage)
     {
+        if (error == null)
+        {
+            throw new ArgumentNullException(nameof(error));
+        }
+
         Assert.That(error.InnerException, Is.InstanceOf<MoneroRpcError>());
-        MoneroRpcError original = (MoneroRpcError)error.InnerException!;
-        Assert.That(original.Message, Is.EqualTo(originalMessage));
+        MoneroRpcError original = error.InnerException as MoneroRpcError
+            ?? throw new AssertionException("Expected the original RPC error as the inner exception.");
+        // NUnit compares originalMessage without dereferencing it.
+        Assert.That(original.Message, Is.EqualTo(originalMessage)); // nosemgrep: codacy.csharp.security.null-dereference
         Assert.That(original.GetCode(), Is.EqualTo(error.GetCode()));
         Assert.That(original.GetRpcMethod(), Is.EqualTo(error.GetRpcMethod()));
         Assert.That(error.GetRpcParams(), Is.Not.Null);
@@ -66,8 +76,18 @@ public class MoneroRpcConnectionUnitTest
     private const string PrimaryAddressJson =
         """{"jsonrpc":"2.0","id":"1","result":{"address":"addr","addresses":[{"address":"addr","address_index":0,"label":"","used":false}]}}""";
 
-    private static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>
-        new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+    private static HttpResponseMessage JsonResponse(HttpStatusCode status, string json)
+    {
+        if (json == null)
+        {
+            throw new ArgumentNullException(nameof(json));
+        }
+
+        return new HttpResponseMessage(status)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+    }
 
     // IsConnectedToDaemon first resolves the primary address via get_address, so answer that call successfully
     // and hand every later request (check_reserve_proof) the response under test. The RPC methods sent are
@@ -75,6 +95,11 @@ public class MoneroRpcConnectionUnitTest
     private MoneroWalletRpc CreateWalletReachingCheckReserve(Func<HttpResponseMessage> checkReserveResponse,
         List<string> methods)
     {
+        if (methods == null)
+        {
+            throw new ArgumentNullException(nameof(methods));
+        }
+
         int calls = 0;
         MoneroRpcConnection rpc = CreateRpc(
             _ => Interlocked.Increment(ref calls) == 1
@@ -83,7 +108,8 @@ public class MoneroRpcConnectionUnitTest
             request =>
             {
                 using JsonDocument body = JsonDocument.Parse(request.Body);
-                methods.Add(body.RootElement.GetProperty("method").GetString()!);
+                methods.Add(body.RootElement.GetProperty("method").GetString()
+                    ?? throw new AssertionException("Expected a JSON-RPC method name."));
             });
         return new MoneroWalletRpc(rpc);
     }
@@ -145,9 +171,9 @@ public class MoneroRpcConnectionUnitTest
     {
         StubHandler handler = new((_, token) => respond(token));
         HttpClient client = new(handler);
-        if (timeout.HasValue)
+        if (timeout is TimeSpan clientTimeout)
         {
-            client.Timeout = timeout.Value;
+            client.Timeout = clientTimeout;
         }
 
         _clients.Add(client);
@@ -158,8 +184,11 @@ public class MoneroRpcConnectionUnitTest
     {
         StubHandler handler = new(async (request, token) =>
         {
-            using JsonDocument body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
-            return respond(body.RootElement.GetProperty("method").GetString()!);
+            HttpContent content = request.Content
+                ?? throw new AssertionException("Expected JSON-RPC request content.");
+            using JsonDocument body = JsonDocument.Parse(await content.ReadAsStringAsync(token));
+            return respond(body.RootElement.GetProperty("method").GetString()
+                ?? throw new AssertionException("Expected a JSON-RPC method name."));
         });
         HttpClient client = new(handler);
         _clients.Add(client);
@@ -178,17 +207,19 @@ public class MoneroRpcConnectionUnitTest
         await rpc.SendCommandAsync<Dictionary<string, object?>, int>("get_address_index", parameters);
 
         Assert.That(captured, Is.Not.Null);
-        Assert.That(captured!.Method, Is.EqualTo(HttpMethod.Post));
-        Assert.That(captured.RequestUri, Is.EqualTo(new Uri("http://127.0.0.1:18082/json_rpc")));
+        CapturedRequest request = captured
+            ?? throw new AssertionException("Expected the HTTP request to be captured.");
+        Assert.That(request.Method, Is.EqualTo(HttpMethod.Post));
+        Assert.That(request.RequestUri, Is.EqualTo(new Uri("http://127.0.0.1:18082/json_rpc")));
 
-        Assert.That(captured.Authorization?.Scheme, Is.EqualTo("Basic"));
-        Assert.That(captured.Authorization?.Parameter,
+        Assert.That(request.Authorization?.Scheme, Is.EqualTo("Basic"));
+        Assert.That(request.Authorization?.Parameter,
             Is.EqualTo(Convert.ToBase64String(Encoding.UTF8.GetBytes("user:pass"))));
 
-        Assert.That(captured.Accept.Select(a => a.MediaType), Is.EqualTo(new[] { "application/json" }));
-        Assert.That(captured.ContentType?.MediaType, Is.EqualTo("application/json"));
+        Assert.That(request.Accept.Select(a => a.MediaType), Is.EqualTo(new[] { "application/json" }));
+        Assert.That(request.ContentType?.MediaType, Is.EqualTo("application/json"));
 
-        using JsonDocument body = JsonDocument.Parse(captured.Body);
+        using JsonDocument body = JsonDocument.Parse(request.Body);
         JsonElement root = body.RootElement;
         Assert.That(root.GetProperty("jsonrpc").GetString(), Is.EqualTo("2.0"));
         Assert.That(root.GetProperty("id").GetString(), Is.Not.Empty);
@@ -217,17 +248,18 @@ public class MoneroRpcConnectionUnitTest
             """{"jsonrpc":"2.0","id":"1","error":{"code":-2,"message":"Address not in wallet"}}""");
         Dictionary<string, object?> parameters = new() { ["address"] = "bad" };
 
-        MoneroRpcError? ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await rpc.SendCommandAsync<Dictionary<string, object?>, string>("get_address_index", parameters));
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await rpc.SendCommandAsync<Dictionary<string, object?>, string>("get_address_index", parameters))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
 #pragma warning disable CS0618
         Assert.That(ex, Is.InstanceOf<JsonRpcApiException>());
-        JsonRpcApiException jsonEx = (JsonRpcApiException)ex!;
+        JsonRpcApiException jsonEx = (JsonRpcApiException)ex;
         Assert.That(jsonEx.Error, Is.Not.Null);
         Assert.That(jsonEx.Error.Code, Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress.ToCode()));
         Assert.That(jsonEx.Error.Message, Is.EqualTo("Address not in wallet"));
 #pragma warning restore CS0618
-        Assert.That(ex!.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress.ToCode()));
+        Assert.That(ex.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress.ToCode()));
         Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.WrongAddress), Is.True);
         Assert.That(ex.Message, Is.EqualTo("Address not in wallet"));
@@ -273,10 +305,11 @@ public class MoneroRpcConnectionUnitTest
     {
         MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.OK, "null");
 
-        MoneroRpcInvalidResponseError? ex = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
-            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance));
+        MoneroRpcInvalidResponseError ex = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
+            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(-1));
+        Assert.That(ex.GetCode(), Is.EqualTo(-1));
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_version"));
     }
 
@@ -286,10 +319,11 @@ public class MoneroRpcConnectionUnitTest
     {
         MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.OK, "{invalid");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await rpc.SendCommandAsync<NoRequestModel, string>("get_balance", NoRequestModel.Instance));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await rpc.SendCommandAsync<NoRequestModel, string>("get_balance", NoRequestModel.Instance))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.Null);
+        Assert.That(ex.GetCode(), Is.Null);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_balance"));
         Assert.That(ex.InnerException, Is.InstanceOf<JsonException>());
         Assert.That(ex.InnerException!.StackTrace, Is.Not.Empty);
@@ -301,10 +335,11 @@ public class MoneroRpcConnectionUnitTest
     {
         MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.BadGateway, "upstream down");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await rpc.SendCommandAsync<NoRequestModel, string>("refresh", NoRequestModel.Instance));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await rpc.SendCommandAsync<NoRequestModel, string>("refresh", NoRequestModel.Instance))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(502));
+        Assert.That(ex.GetCode(), Is.EqualTo(502));
         Assert.That(ex.Message, Does.Contain("upstream down"));
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("refresh"));
     }
@@ -316,10 +351,11 @@ public class MoneroRpcConnectionUnitTest
         HttpRequestException original = new("Connection refused", new IOException("Socket failure"));
         MoneroRpcConnection rpc = CreateRpc(_ => throw original);
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.Null);
+        Assert.That(ex.GetCode(), Is.Null);
         Assert.That(ex.Message, Is.EqualTo("Connection refused"));
         Assert.That(ex.InnerException, Is.SameAs(original));
         Assert.That(ex.InnerException!.InnerException, Is.SameAs(original.InnerException));
@@ -354,10 +390,11 @@ public class MoneroRpcConnectionUnitTest
             return new HttpResponseMessage(HttpStatusCode.OK);
         }, timeout: TimeSpan.FromMilliseconds(50));
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await rpc.SendCommandAsync<NoRequestModel, string>("get_version", NoRequestModel.Instance))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.Null);
+        Assert.That(ex.GetCode(), Is.Null);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_version"));
         Assert.That(ex.Message, Is.Not.Empty);
         Assert.That(ex.InnerException, Is.InstanceOf<OperationCanceledException>());
@@ -371,10 +408,11 @@ public class MoneroRpcConnectionUnitTest
             """{"jsonrpc":"2.0","id":"1","error":{"code":-2,"message":"Address not in wallet"}}""");
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcError? ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await wallet.GetAddressIndex("bad_addr"));
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.GetAddressIndex("bad_addr"))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress.ToCode()));
+        Assert.That(ex.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress.ToCode()));
         Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongAddress));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.WrongAddress), Is.True);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_address_index"));
@@ -388,10 +426,11 @@ public class MoneroRpcConnectionUnitTest
             """{"jsonrpc":"2.0","id":"1","error":{"code":-5,"message":"Invalid payment ID"}}""");
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await wallet.GetIntegratedAddress("std_addr", "bad_pid"));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await wallet.GetIntegratedAddress("std_addr", "bad_pid"))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongPaymentId.ToCode()));
+        Assert.That(ex.GetCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongPaymentId.ToCode()));
         Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.WrongPaymentId));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.WrongPaymentId), Is.True);
         Assert.That(ex.Message, Is.EqualTo("Invalid payment ID: bad_pid"));
@@ -406,13 +445,15 @@ public class MoneroRpcConnectionUnitTest
         MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.OK, "null");
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcInvalidResponseError? txEx = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
-            await wallet.GetTxKey("abc"));
-        Assert.That(txEx!.StackTrace, Does.Contain("SendCommandAsync"));
+        MoneroRpcInvalidResponseError txEx = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
+            await wallet.GetTxKey("abc"))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
+        Assert.That(txEx.StackTrace, Does.Contain("SendCommandAsync"));
 
-        MoneroRpcInvalidResponseError? createEx = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
-            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p")));
-        Assert.That(createEx!.StackTrace, Does.Contain("SendCommandAsync"));
+        MoneroRpcInvalidResponseError createEx = await Assert.ThrowsAsync<MoneroRpcInvalidResponseError>(async () =>
+            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p")))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
+        Assert.That(createEx.StackTrace, Does.Contain("SendCommandAsync"));
     }
 
     // Wallet and daemon RPC error code enums and extension helpers map known RPC codes and return null otherwise
@@ -443,6 +484,19 @@ public class MoneroRpcConnectionUnitTest
         Assert.That(noCodeError.HasCode(MoneroDaemonRpcErrorCode.WrongParam), Is.False);
     }
 
+    [Test]
+    public void TestRpcErrorCodeExtensionsRejectNullError()
+    {
+        Assert.Throws<ArgumentNullException>(() =>
+            MoneroWalletRpcErrorCodeExtensions.HasCode(null!, MoneroWalletRpcErrorCode.UnknownError));
+        Assert.Throws<ArgumentNullException>(() =>
+            MoneroWalletRpcErrorCodeExtensions.GetWalletRpcErrorCode(null!));
+        Assert.Throws<ArgumentNullException>(() =>
+            MoneroDaemonRpcErrorCodeExtensions.HasCode(null!, MoneroDaemonRpcErrorCode.WrongParam));
+        Assert.Throws<ArgumentNullException>(() =>
+            MoneroDaemonRpcErrorCodeExtensions.GetDaemonRpcErrorCode(null!));
+    }
+
     // Sync must release its semaphore when the RPC call fails, otherwise every later Sync() hangs forever
     [TestCase("no connection to daemon")]
     [TestCase("No connection to daemon")]
@@ -451,8 +505,9 @@ public class MoneroRpcConnectionUnitTest
         MoneroWalletRpc wallet =
             CreateWalletWithRpcError(MoneroWalletRpcErrorCode.NoDaemonConnection, rpcMessage);
 
-        MoneroRpcError first = (await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await wallet.Sync(123, null)))!;
+        MoneroRpcError first = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.Sync(123, null))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
         Assert.That(first.Message, Is.EqualTo("Wallet is not connected to daemon"));
         Assert.That(first.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NoDaemonConnection));
         Assert.That(first.GetRpcMethod(), Is.EqualTo("refresh"));
@@ -542,11 +597,13 @@ public class MoneroRpcConnectionUnitTest
     [TestCase(MoneroWalletRpcErrorCode.UnknownError, "wallet is offline", false)]
     public async Task TestIsViewOnlyHandlesRpcErrors(MoneroWalletRpcErrorCode code, string message, bool expected)
     {
-        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message);
+        // code is a non-nullable enum.
+        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message); // nosemgrep: codacy.csharp.security.null-dereference
 
         bool isViewOnly = await wallet.IsViewOnly();
 
-        Assert.That(isViewOnly, Is.EqualTo(expected));
+        // expected is a non-nullable bool.
+        Assert.That(isViewOnly, Is.EqualTo(expected)); // nosemgrep: codacy.csharp.security.null-dereference
     }
 
     // Invalid responses use code -1 too, but must not be mistaken for the wallet's UnknownError response
@@ -566,9 +623,10 @@ public class MoneroRpcConnectionUnitTest
         MoneroRpcConnection rpc = CreateRpc(_ => throw new HttpRequestException("Connection refused"));
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.IsViewOnly());
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.IsViewOnly())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.Null);
+        Assert.That(ex.GetCode(), Is.Null);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("query_key"));
     }
 
@@ -579,9 +637,10 @@ public class MoneroRpcConnectionUnitTest
         MoneroRpcConnection rpc = CreateRpc(HttpStatusCode.BadGateway, "upstream down");
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.IsViewOnly());
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.IsViewOnly())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(502));
+        Assert.That(ex.GetCode(), Is.EqualTo(502));
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("query_key"));
     }
 
@@ -590,12 +649,15 @@ public class MoneroRpcConnectionUnitTest
     [TestCase(MoneroWalletRpcErrorCode.NonDeterministic, "The wallet is non-deterministic. Cannot display seed.")]
     public async Task TestIsViewOnlyRethrowsOtherRpcErrors(MoneroWalletRpcErrorCode code, string message)
     {
-        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message);
+        // code is a non-nullable enum.
+        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message); // nosemgrep: codacy.csharp.security.null-dereference
 
-        MoneroRpcError? ex = await Assert.CatchAsync<MoneroRpcError>(async () => await wallet.IsViewOnly());
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () => await wallet.IsViewOnly())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetWalletRpcErrorCode(), Is.EqualTo(code));
-        Assert.That(ex!.GetRpcMethod(), Is.EqualTo("query_key"));
+        // code is a non-nullable enum.
+        Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(code)); // nosemgrep: codacy.csharp.security.null-dereference
+        Assert.That(ex.GetRpcMethod(), Is.EqualTo("query_key"));
     }
 
     // A closed wallet must throw NotOpen rather than report a successful daemon connection.
@@ -607,12 +669,14 @@ public class MoneroRpcConnectionUnitTest
             RpcErrorJson(MoneroWalletRpcErrorCode.NotOpen.ToCode(), "No wallet file"), request =>
             {
                 using JsonDocument body = JsonDocument.Parse(request.Body);
-                methods.Add(body.RootElement.GetProperty("method").GetString()!);
+                methods.Add(body.RootElement.GetProperty("method").GetString()
+                    ?? throw new AssertionException("Expected a JSON-RPC method name."));
             });
         MoneroWalletRpc wallet = new(rpc);
 
-        MoneroRpcError ex = (await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await wallet.IsConnectedToDaemon()))!;
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.IsConnectedToDaemon())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
         Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NotOpen));
         Assert.That(ex.Message, Is.EqualTo("No wallet file"));
@@ -629,8 +693,9 @@ public class MoneroRpcConnectionUnitTest
             () => JsonResponse(HttpStatusCode.OK,
                 RpcErrorJson(MoneroWalletRpcErrorCode.NotOpen.ToCode(), "No wallet file")), methods);
 
-        MoneroRpcError ex = (await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await wallet.IsConnectedToDaemon()))!;
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.IsConnectedToDaemon())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
         Assert.That(ex.GetWalletRpcErrorCode(), Is.EqualTo(MoneroWalletRpcErrorCode.NotOpen));
         Assert.That(ex.Message, Is.EqualTo("No wallet file"));
@@ -682,11 +747,13 @@ public class MoneroRpcConnectionUnitTest
     {
         List<string> methods = [];
         MoneroWalletRpc wallet = CreateWalletReachingCheckReserve(
-            () => JsonResponse(HttpStatusCode.OK, RpcErrorJson(code.ToCode(), message)), methods);
+            // code is a non-nullable enum.
+            () => JsonResponse(HttpStatusCode.OK, RpcErrorJson(code.ToCode(), message)), methods); // nosemgrep: codacy.csharp.security.null-dereference
 
         bool isConnected = await wallet.IsConnectedToDaemon();
 
-        Assert.That(isConnected, Is.EqualTo(expected));
+        // expected is a non-nullable bool.
+        Assert.That(isConnected, Is.EqualTo(expected)); // nosemgrep: codacy.csharp.security.null-dereference
         Assert.That(methods, Is.EqualTo(CheckReserveMethods));
     }
 
@@ -700,9 +767,10 @@ public class MoneroRpcConnectionUnitTest
                 """{"jsonrpc":"2.0","id":"1","result":{"good":true,"total":0,"spent":0}}"""),
             methods);
 
-        Exception? ex = await Assert.ThrowsAsync<Exception>(async () => await wallet.IsConnectedToDaemon());
+        Exception ex = await Assert.ThrowsAsync<Exception>(async () => await wallet.IsConnectedToDaemon())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.Message, Is.EqualTo("check reserve expected to fail"));
+        Assert.That(ex.Message, Is.EqualTo("check reserve expected to fail"));
         Assert.That(methods, Is.EqualTo(CheckReserveMethods));
     }
 
@@ -712,13 +780,16 @@ public class MoneroRpcConnectionUnitTest
     public async Task TestIsConnectedToDaemonRethrowsNonNegativeRpcErrorCode(int code)
     {
         List<string> methods = [];
-        MoneroWalletRpc wallet = CreateWalletReachingCheckReserve(
+        // code is a non-nullable int.
+        MoneroWalletRpc wallet = CreateWalletReachingCheckReserve( // nosemgrep: codacy.csharp.security.null-dereference
             () => JsonResponse(HttpStatusCode.OK, RpcErrorJson(code, "unexpected non-negative code")), methods);
 
-        MoneroRpcError? ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
-            await wallet.IsConnectedToDaemon());
+        MoneroRpcError ex = await Assert.CatchAsync<MoneroRpcError>(async () =>
+            await wallet.IsConnectedToDaemon())
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.GetCode(), Is.EqualTo(code));
+        // code is a non-nullable int.
+        Assert.That(ex.GetCode(), Is.EqualTo(code)); // nosemgrep: codacy.csharp.security.null-dereference
         Assert.That(methods, Is.EqualTo(CheckReserveMethods));
     }
 
@@ -739,7 +810,8 @@ public class MoneroRpcConnectionUnitTest
     [TestCase(MoneroWalletRpcErrorCode.UnknownError, "Unknown error")]
     public async Task TestIsClosedReturnsFalseOnOtherMoneroRpcErrors(MoneroWalletRpcErrorCode code, string message)
     {
-        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message);
+        // code is a non-nullable enum.
+        MoneroWalletRpc wallet = CreateWalletWithRpcError(code, message); // nosemgrep: codacy.csharp.security.null-dereference
 
         bool isClosed = await wallet.IsClosed();
 
@@ -792,9 +864,10 @@ public class MoneroRpcConnectionUnitTest
         MoneroWalletRpc wallet =
             CreateWalletWithRpcError(MoneroWalletRpcErrorCode.WrongTxId, "TX ID has invalid format");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.GetTxKey("bad_txid"));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () => await wallet.GetTxKey("bad_txid"))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.Message, Is.EqualTo("TX hash has invalid format"));
+        Assert.That(ex.Message, Is.EqualTo("TX hash has invalid format"));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.WrongTxId), Is.True);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("get_tx_key"));
         AssertNormalizedErrorPreservesOriginal(ex, "TX ID has invalid format");
@@ -806,10 +879,11 @@ public class MoneroRpcConnectionUnitTest
     {
         MoneroWalletRpc wallet = CreateWalletWithRpcError(MoneroWalletRpcErrorCode.UnknownError, "basic_string");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await wallet.CheckTxProof("txid", "addr", "msg", ""));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await wallet.CheckTxProof("txid", "addr", "msg", ""))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.Message, Is.EqualTo("Must provide signature to check tx proof"));
+        Assert.That(ex.Message, Is.EqualTo("Must provide signature to check tx proof"));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.UnknownError), Is.True);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("check_tx_proof"));
         AssertNormalizedErrorPreservesOriginal(ex, "basic_string");
@@ -839,10 +913,11 @@ public class MoneroRpcConnectionUnitTest
         MoneroWalletRpc wallet = CreateWalletWithRpcError(MoneroWalletRpcErrorCode.UnknownError,
             "Cannot create wallet. Already exists.");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p")));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p")))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.Message, Is.EqualTo("Wallet already exists: w"));
+        Assert.That(ex.Message, Is.EqualTo("Wallet already exists: w"));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.UnknownError), Is.True);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("create_wallet"));
         AssertNormalizedErrorPreservesOriginal(ex, "Cannot create wallet. Already exists.");
@@ -855,10 +930,11 @@ public class MoneroRpcConnectionUnitTest
         MoneroWalletRpc wallet = CreateWalletWithRpcError(MoneroWalletRpcErrorCode.UnknownError,
             "Electrum-style word list failed verification");
 
-        MoneroRpcError? ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
-            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p").SetSeed("bad seed")));
+        MoneroRpcError ex = await Assert.ThrowsAsync<MoneroRpcError>(async () =>
+            await wallet.CreateWallet(new MoneroWalletConfig().SetPath("w").SetPassword("p").SetSeed("bad seed")))
+            ?? throw new AssertionException("Expected an exception to be returned by NUnit.");
 
-        Assert.That(ex!.Message, Is.EqualTo("Invalid mnemonic"));
+        Assert.That(ex.Message, Is.EqualTo("Invalid mnemonic"));
         Assert.That(ex.HasCode(MoneroWalletRpcErrorCode.UnknownError), Is.True);
         Assert.That(ex.GetRpcMethod(), Is.EqualTo("restore_deterministic_wallet"));
         AssertNormalizedErrorPreservesOriginal(ex, "Electrum-style word list failed verification");
