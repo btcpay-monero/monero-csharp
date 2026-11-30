@@ -291,11 +291,8 @@ public class MoneroWalletRpc : IMoneroWallet
             await _rpc.SendCommandAsync<MoneroJsonRpcParams, MoneroRpcResponse>("query_key", parameters);
             return false; // key retrieval succeeds if not view-only
         }
-        catch (MoneroRpcInvalidResponseError)
-        {
-            throw;
-        }
-        catch (MoneroError e)
+        // A filter is needed here so that an invalid rpc response error propagates instead of incorrectly returning false
+        catch (MoneroError e) when (e is not MoneroRpcInvalidResponseError)
         {
             if (e.HasCode(MoneroWalletRpcErrorCode.WatchOnly))
             {
@@ -480,8 +477,6 @@ public class MoneroWalletRpc : IMoneroWallet
         {
             if (e.Message.Contains("Invalid payment ID"))
             {
-                // Throw MoneroRpcError rather than a plain MoneroError so callers doing `catch (MoneroRpcError)`
-                // still see this failure as an RPC error. Attach method and params are for debugging
                 throw new MoneroRpcError("Invalid payment ID: " + paymentId,
                     MoneroWalletRpcErrorCode.WrongPaymentId.ToCode(), e.GetRpcMethod(), e.GetRpcParams(), e);
             }
