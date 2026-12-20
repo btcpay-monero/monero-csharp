@@ -76,7 +76,6 @@ internal class MoneroWalletPoller
             // skip if wallet is closed
             if (await _wallet.IsClosed())
             {
-                _numPolling--;
                 return;
             }
 
@@ -85,7 +84,6 @@ internal class MoneroWalletPoller
             {
                 _prevHeight = await _wallet.GetHeight();
                 _prevBalances = await GetBalances(null, null);
-                _numPolling--;
                 return;
             }
 
@@ -103,18 +101,19 @@ internal class MoneroWalletPoller
 
             // announce balance changes
             await CheckForChangedBalances();
-            _numPolling--;
         }
         catch (Exception e)
         {
-            _numPolling--;
             if (_isPolling)
             {
                 MoneroUtils.Log(0, "Failed to background poll wallet '" + _wallet.GetPath() + "': " + e.Message);
             }
         }
-
-        _semaphore.Release();
+        finally
+        {
+            _numPolling--;
+            _semaphore.Release();
+        }
     }
 
     private void OnNewBlock(ulong height)
